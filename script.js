@@ -35,12 +35,16 @@ function getMondayForWeek(weekValue) {
 // Return today's date in the ISO year and week format.
 function getCurrentWeekValue() {
     const today = new Date();
-    const date = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-    const januaryFourth = new Date(date.getFullYear(), 0, 4);
-    const januaryFourthDay = januaryFourth.getDay() || 7;
-    date.setDate(date.getDate() - januaryFourthDay + 1);
-    const weekNumber = 1 + Math.round((date - januaryFourth) / 86400000 / 7);
-    return date.getFullYear() + "-W" + String(weekNumber).padStart(2, "0");
+    // Thursday determines which year the ISO week belongs to.
+    const thursday = new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()));
+    const weekday = thursday.getUTCDay() || 7;
+    thursday.setUTCDate(thursday.getUTCDate() + 4 - weekday);
+
+    const year = thursday.getUTCFullYear();
+    const firstDay = Date.UTC(year, 0, 1);
+    const daysSinceJanuaryFirst = (thursday.getTime() - firstDay) / 86400000;
+    const weekNumber = 1 + Math.floor(daysSinceJanuaryFirst / 7);
+    return year + "-W" + String(weekNumber).padStart(2, "0");
 }
 
 let additionalActivityDates = [];
@@ -129,40 +133,32 @@ function handleTargetsSubmit(event) {
     renderWarnings();
 }
 
-// Add a valid activity to local storage and reset the form.
-function handleActivitySubmit(event) {
-    event.preventDefault();
-
-    const nameInput = document.getElementById("activity-name");
-    const categoryInput = document.getElementById("activity-category");
-    const dateInput = document.getElementById("activity-date");
-    const startInput = document.getElementById("planned-start");
-    const endInput = document.getElementById("planned-end");
-    const message = document.getElementById("activity-message");
-
-    const name = nameInput.value.trim();
-    const category = categoryInput.value;
-    const date = dateInput.value;
-    const plannedStart = startInput.value;
-    const plannedEnd = endInput.value;
-
+// Check the required fields and the order of the planned times.
+function validateActivity(name, category, date, plannedStart, plannedEnd) {
     if (name === "" || category === "" || date === "" || plannedStart === "" || plannedEnd === "") {
-        message.textContent = "Please fill in every field.";
-        return;
+        return "Please fill in every field.";
     }
 
     if (timeToMinutes(plannedEnd) <= timeToMinutes(plannedStart)) {
-        message.textContent = "The planned end time must be after the planned start time.";
-        return;
+        return "The planned end time must be after the planned start time.";
     }
+    return "";
+}
 
-    let activities = JSON.parse(localStorage.getItem("lifeBalanceActivities") || "[]");
+// Include the main date only once.
+function getActivityDates(date) {
     const activityDates = [date];
     additionalActivityDates.forEach(function(additionalDate) {
         if (additionalDate !== date) {
             activityDates.push(additionalDate);
         }
     });
+    return activityDates;
+}
+
+// Save a separate activity for each selected date.
+function saveActivities(activityDates, name, category, plannedStart, plannedEnd) {
+    let activities = JSON.parse(localStorage.getItem("lifeBalanceActivities") || "[]");
     activityDates.forEach(function(activityDate) {
         activities.push({
             name: name,
@@ -173,8 +169,25 @@ function handleActivitySubmit(event) {
         });
     });
     localStorage.setItem("lifeBalanceActivities", JSON.stringify(activities));
+}
 
-    // Add the submitted activity details to the recent activities list.
+// Add a valid activity to local storage and reset the form.
+function handleActivitySubmit(event) {
+    event.preventDefault();
+
+    const name = document.getElementById("activity-name").value.trim();
+    const category = document.getElementById("activity-category").value;
+    const date = document.getElementById("activity-date").value;
+    const plannedStart = document.getElementById("planned-start").value;
+    const plannedEnd = document.getElementById("planned-end").value;
+    const message = document.getElementById("activity-message");
+    message.textContent = validateActivity(name, category, date, plannedStart, plannedEnd);
+    if (message.textContent !== "") {
+        return;
+    }
+
+    const activityDates = getActivityDates(date);
+    saveActivities(activityDates, name, category, plannedStart, plannedEnd);
     saveRecentActivity(name, category, plannedStart, plannedEnd);
 
     message.textContent = "Activity added for " + activityDates.length +
@@ -298,9 +311,22 @@ function handleCompletedAsPlanned(event, activityIndex) {
     handleActualSubmit(event, activityIndex);
 }
 
+// Load only the activities from Monday through Sunday of the selected week.
+function getWeekActivities(weekValue) {
+    const monday = getMondayForWeek(weekValue);
+    const sunday = new Date(monday);
+    sunday.setDate(monday.getDate() + 6);
+    const firstDate = dateToString(monday);
+    const lastDate = dateToString(sunday);
+    const activities = JSON.parse(localStorage.getItem("lifeBalanceActivities") || "[]");
+    return activities.filter(function(activity) {
+        return activity.date >= firstDate && activity.date <= lastDate;
+    });
+}
+
 // Add planned and actual minutes for matching activities to a category total.
-function addActivityHours(activity, category, firstDate, lastDate, totals) {
-    if (activity.category !== category || activity.date < firstDate || activity.date > lastDate) {
+function addActivityHours(activity, category, totals) {
+    if (activity.category !== category) {
         return;
     }
 
@@ -328,10 +354,10 @@ function createHoursSummaryTable() {
 }
 
 // Add one category's planned and actual totals to the summary table.
-function addHoursSummaryRow(tableBody, category, activities, firstDate, lastDate) {
+function addHoursSummaryRow(tableBody, category, activities) {
     const totals = { planned: 0, actual: 0 };
     activities.forEach(function(activity) {
-        addActivityHours(activity, category.value, firstDate, lastDate, totals);
+        addActivityHours(activity, category.value, totals);
     });
 
     const row = document.createElement("tr");
@@ -347,8 +373,29 @@ function addHoursSummaryRow(tableBody, category, activities, firstDate, lastDate
     tableBody.appendChild(row);
 }
 
+// Count work toward both the work limit and the combined limit.
+function addToWarningTotals(activity, totals) {
+    const plannedMinutes = timeToMinutes(activity.plannedEnd) - timeToMinutes(activity.plannedStart);
+    let actualMinutes = 0;
+    if (activity.actualStart && activity.actualEnd) {
+        actualMinutes = timeToMinutes(activity.actualEnd) - timeToMinutes(activity.actualStart);
+    }
+
+    if (activity.category === "work") {
+        totals.workPlanned += plannedMinutes;
+        totals.workActual += actualMinutes;
+    }
+    if (activity.category === "work" || activity.category === "study" || activity.category === "church") {
+        totals.responsibilityPlanned += plannedMinutes;
+        totals.responsibilityActual += actualMinutes;
+    }
+    if (activity.category === "personal") {
+        totals.restPlanned += plannedMinutes;
+    }
+}
+
 // Find planned and actual weekly totals for the selected categories.
-function getWarningTotals(activities, firstDate, lastDate) {
+function getWarningTotals(activities) {
     const totals = {
         workPlanned: 0,
         workActual: 0,
@@ -358,27 +405,7 @@ function getWarningTotals(activities, firstDate, lastDate) {
     };
 
     activities.forEach(function(activity) {
-        if (activity.date < firstDate || activity.date > lastDate) {
-            return;
-        }
-
-        const plannedMinutes = timeToMinutes(activity.plannedEnd) - timeToMinutes(activity.plannedStart);
-        let actualMinutes = 0;
-        if (activity.actualStart && activity.actualEnd) {
-            actualMinutes = timeToMinutes(activity.actualEnd) - timeToMinutes(activity.actualStart);
-        }
-
-        if (activity.category === "work") {
-            totals.workPlanned += plannedMinutes;
-            totals.workActual += actualMinutes;
-        }
-        if (activity.category === "work" || activity.category === "study" || activity.category === "church") {
-            totals.responsibilityPlanned += plannedMinutes;
-            totals.responsibilityActual += actualMinutes;
-        }
-        if (activity.category === "personal") {
-            totals.restPlanned += plannedMinutes;
-        }
+        addToWarningTotals(activity, totals);
     });
 
     return totals;
@@ -389,6 +416,66 @@ function addWarning(warnings, message) {
     const warning = document.createElement("p");
     warning.textContent = message;
     warnings.appendChild(warning);
+}
+
+// Capitalize the category name for activity cards and warnings.
+function categoryLabel(category) {
+    return category.charAt(0).toUpperCase() + category.slice(1);
+}
+
+// Activities that meet exactly at the end time do not overlap.
+function activitiesOverlap(first, second) {
+    return first.date === second.date &&
+        timeToMinutes(first.plannedStart) < timeToMinutes(second.plannedEnd) &&
+        timeToMinutes(second.plannedStart) < timeToMinutes(first.plannedEnd);
+}
+
+// Compare each pair once, skipping activities already checked.
+function showOverlapWarnings(warnings, activities) {
+    for (let i = 0; i < activities.length; i++) {
+        const first = activities[i];
+        for (let j = i + 1; j < activities.length; j++) {
+            const second = activities[j];
+            if (activitiesOverlap(first, second)) {
+                const date = dateFromString(first.date).toLocaleDateString("en-US");
+                addWarning(warnings, categoryLabel(first.category) + " activity overlaps " +
+                    categoryLabel(second.category) + " activity on " + date + ".");
+            }
+        }
+    }
+}
+
+// Compare one weekly total in minutes with its maximum in hours.
+function checkMaximum(warnings, label, minutes, maximum) {
+    if (maximum === undefined || maximum === "") {
+        return;
+    }
+    const limit = Number(maximum);
+    const excess = minutes / 60 - limit;
+    if (excess > 0) {
+        addWarning(warnings, label + " hours are " + excess.toFixed(1) +
+            " hours over the " + limit + " hour maximum.");
+    }
+}
+
+// Check both maximums and the minimum planned rest time.
+function showTargetWarnings(warnings, totals) {
+    const targets = JSON.parse(localStorage.getItem("lifeBalanceTargets") || "{}");
+    checkMaximum(warnings, "Planned work", totals.workPlanned, targets.workLimit);
+    checkMaximum(warnings, "Actual work", totals.workActual, targets.workLimit);
+    checkMaximum(warnings, "Planned work, study and church",
+        totals.responsibilityPlanned, targets.responsibilityLimit);
+    checkMaximum(warnings, "Actual work, study and church",
+        totals.responsibilityActual, targets.responsibilityLimit);
+
+    if (targets.restMinimum !== undefined && targets.restMinimum !== "") {
+        const restMinimum = Number(targets.restMinimum);
+        const restShort = restMinimum - (totals.restPlanned / 60);
+        if (restShort > 0) {
+            addWarning(warnings, "Planned personal or rest time is " + restShort.toFixed(1) +
+                " hours short of the " + restMinimum + " hour minimum.");
+        }
+    }
 }
 
 // Show conflicts and weekly target warnings for the selected week.
@@ -402,87 +489,31 @@ function renderWarnings() {
         return;
     }
 
-    const monday = getMondayForWeek(selectedWeek.value);
-    const sunday = new Date(monday);
-    sunday.setDate(monday.getDate() + 6);
-    const firstDate = dateToString(monday);
-    const lastDate = dateToString(sunday);
-    const activities = JSON.parse(localStorage.getItem("lifeBalanceActivities") || "[]");
-    const weekActivities = activities.filter(function(activity) {
-        return activity.date >= firstDate && activity.date <= lastDate;
-    });
-
-    let warningCount = 0;
-
-    for (let firstIndex = 0; firstIndex < weekActivities.length; firstIndex++) {
-        const firstActivity = weekActivities[firstIndex];
-        for (let secondIndex = firstIndex + 1; secondIndex < weekActivities.length; secondIndex++) {
-            const secondActivity = weekActivities[secondIndex];
-            const overlapsDate = firstActivity.date === secondActivity.date;
-            const firstStart = timeToMinutes(firstActivity.plannedStart);
-            const firstEnd = timeToMinutes(firstActivity.plannedEnd);
-            const secondStart = timeToMinutes(secondActivity.plannedStart);
-            const secondEnd = timeToMinutes(secondActivity.plannedEnd);
-            const overlapsTime = firstStart < secondEnd && secondStart < firstEnd;
-
-            if (overlapsDate && overlapsTime) {
-                const firstLabel = firstActivity.category.charAt(0).toUpperCase() + firstActivity.category.slice(1);
-                const secondLabel = secondActivity.category.charAt(0).toUpperCase() + secondActivity.category.slice(1);
-                addWarning(warnings, firstLabel + " activity overlaps " + secondLabel + " activity on " +
-                    dateFromString(firstActivity.date).toLocaleDateString("en-US") + ".");
-                warningCount++;
-            }
-        }
-    }
-
-    const targets = JSON.parse(localStorage.getItem("lifeBalanceTargets") || "{}");
-    const totals = getWarningTotals(weekActivities, firstDate, lastDate);
-
-    if (targets.workLimit !== undefined && targets.workLimit !== "") {
-        const workLimit = Number(targets.workLimit);
-        const plannedOver = (totals.workPlanned / 60) - workLimit;
-        const actualOver = (totals.workActual / 60) - workLimit;
-        if (plannedOver > 0) {
-            addWarning(warnings, "Planned work hours are " + plannedOver.toFixed(1) + " hours over the " +
-                workLimit + " hour maximum.");
-            warningCount++;
-        }
-        if (actualOver > 0) {
-            addWarning(warnings, "Actual work hours are " + actualOver.toFixed(1) + " hours over the " +
-                workLimit + " hour maximum.");
-            warningCount++;
-        }
-    }
-
-    if (targets.responsibilityLimit !== undefined && targets.responsibilityLimit !== "") {
-        const responsibilityLimit = Number(targets.responsibilityLimit);
-        const plannedOver = (totals.responsibilityPlanned / 60) - responsibilityLimit;
-        const actualOver = (totals.responsibilityActual / 60) - responsibilityLimit;
-        if (plannedOver > 0) {
-            addWarning(warnings, "Planned work, study and church hours are " + plannedOver.toFixed(1) +
-                " hours over the " + responsibilityLimit + " hour maximum.");
-            warningCount++;
-        }
-        if (actualOver > 0) {
-            addWarning(warnings, "Actual work, study and church hours are " + actualOver.toFixed(1) +
-                " hours over the " + responsibilityLimit + " hour maximum.");
-            warningCount++;
-        }
-    }
-
-    if (targets.restMinimum !== undefined && targets.restMinimum !== "") {
-        const restMinimum = Number(targets.restMinimum);
-        const restShort = restMinimum - (totals.restPlanned / 60);
-        if (restShort > 0) {
-            addWarning(warnings, "Planned personal or rest time is " + restShort.toFixed(1) +
-                " hours short of the " + restMinimum + " hour minimum.");
-            warningCount++;
-        }
-    }
-
-    if (warningCount === 0) {
+    const activities = getWeekActivities(selectedWeek.value);
+    showOverlapWarnings(warnings, activities);
+    showTargetWarnings(warnings, getWarningTotals(activities));
+    if (warnings.childElementCount === 0) {
         addWarning(warnings, "No warnings for this week.");
     }
+}
+
+// Build one row for each category, including categories with no activities.
+function buildHoursTable(activities) {
+    const categories = [
+        { value: "work", label: "Work" },
+        { value: "study", label: "Study" },
+        { value: "church", label: "Church" },
+        { value: "exercise", label: "Exercise" },
+        { value: "personal", label: "Personal/Rest" }
+    ];
+    const table = createHoursSummaryTable();
+    const tableBody = document.createElement("tbody");
+
+    categories.forEach(function(category) {
+        addHoursSummaryRow(tableBody, category, activities);
+    });
+    table.appendChild(tableBody);
+    return table;
 }
 
 // Render planned and recorded hours for each category in the selected week.
@@ -495,43 +526,20 @@ function renderHoursSummary() {
         return;
     }
 
-    const categories = [
-        { value: "work", label: "Work" },
-        { value: "study", label: "Study" },
-        { value: "church", label: "Church" },
-        { value: "exercise", label: "Exercise" },
-        { value: "personal", label: "Personal/Rest" }
-    ];
-    const monday = getMondayForWeek(selectedWeek.value);
-    const sunday = new Date(monday);
-    sunday.setDate(monday.getDate() + 6);
-    const activities = JSON.parse(localStorage.getItem("lifeBalanceActivities") || "[]");
-    const table = createHoursSummaryTable();
-    const tableBody = document.createElement("tbody");
-
-    categories.forEach(function(category) {
-        addHoursSummaryRow(tableBody, category, activities, dateToString(monday), dateToString(sunday));
-    });
-    table.appendChild(tableBody);
-    summary.appendChild(table);
-    renderExerciseProgress(monday, sunday);
+    const activities = getWeekActivities(selectedWeek.value);
+    summary.appendChild(buildHoursTable(activities));
+    renderExerciseProgress(activities);
 }
 
 // Show exercise progress for the selected week.
-function renderExerciseProgress(monday, sunday) {
+function renderExerciseProgress(activities) {
     const summary = document.getElementById("hours-summary");
     const targets = JSON.parse(localStorage.getItem("lifeBalanceTargets") || "{}");
-    const activities = JSON.parse(localStorage.getItem("lifeBalanceActivities") || "[]");
-    let actualMinutes = 0;
-
+    const totals = { planned: 0, actual: 0 };
     activities.forEach(function(activity) {
-        if (activity.category === "exercise" && activity.date >= dateToString(monday) &&
-            activity.date <= dateToString(sunday) && activity.actualStart && activity.actualEnd) {
-            actualMinutes += timeToMinutes(activity.actualEnd) - timeToMinutes(activity.actualStart);
-        }
+        addActivityHours(activity, "exercise", totals);
     });
-
-    const actualHours = actualMinutes / 60;
+    const actualHours = totals.actual / 60;
     const goalHours = targets.exerciseGoal === undefined || targets.exerciseGoal === "" ? 0 : Number(targets.exerciseGoal);
     let percentage = 0;
     if (goalHours > 0) {
@@ -543,6 +551,99 @@ function renderExerciseProgress(monday, sunday) {
     progress.textContent = "Exercise goal: " + Number(actualHours.toFixed(2)) + " of " +
         Number(goalHours) + " hours (" + percentage + "%).";
     summary.appendChild(progress);
+}
+
+// Create the delete button for a saved activity.
+function createDeleteButton(activityIndex) {
+    const deleteButton = document.createElement("button");
+    deleteButton.type = "button";
+    deleteButton.className = "delete-activity";
+    deleteButton.textContent = "Delete";
+
+    deleteButton.addEventListener("click", function() {
+        deleteActivity(activityIndex);
+    });
+    return deleteButton;
+}
+
+// Show a saved actual time or leave the field blank.
+function createTimeInput(id, savedTime) {
+    const input = document.createElement("input");
+    input.type = "time";
+    input.id = id;
+    input.className = "actual-time";
+    input.value = savedTime || "";
+    return input;
+}
+
+// Provide the two ways to record actual times.
+function createActualButtons(activityIndex) {
+    const actualSubmitButton = document.createElement("button");
+    actualSubmitButton.type = "button";
+    actualSubmitButton.className = "submit-actual-times";
+    actualSubmitButton.textContent = "Save Actual Times";
+    actualSubmitButton.addEventListener("click", function(event) {
+        handleActualSubmit(event, activityIndex);
+    });
+
+    const completedButton = document.createElement("button");
+    completedButton.type = "button";
+    completedButton.className = "completed-as-planned";
+    completedButton.textContent = "Completed as planned";
+    completedButton.addEventListener("click", function(event) {
+        handleCompletedAsPlanned(event, activityIndex);
+    });
+
+    const actualButtons = document.createElement("div");
+    actualButtons.className = "actual-buttons";
+    actualButtons.appendChild(actualSubmitButton);
+    actualButtons.appendChild(completedButton);
+    return actualButtons;
+}
+
+// Build a timetable card with the planned activity and actual time controls.
+function createActivityCard(activity, activityIndex) {
+    const activityElement = document.createElement("div");
+    activityElement.className = "activity-item " + activity.category;
+
+    const activityText = document.createElement("span");
+    activityText.textContent = activity.plannedStart + "-" + activity.plannedEnd + " " +
+        activity.name + " (" + categoryLabel(activity.category) + ")";
+    const actualMessage = document.createElement("div");
+    actualMessage.id = "actual-message-" + activityIndex;
+    actualMessage.className = "actual-message";
+
+    activityElement.appendChild(activityText);
+    activityElement.appendChild(createDeleteButton(activityIndex));
+    activityElement.appendChild(createTimeInput("actual-start-" + activityIndex, activity.actualStart));
+    activityElement.appendChild(createTimeInput("actual-end-" + activityIndex, activity.actualEnd));
+    activityElement.appendChild(actualMessage);
+    activityElement.appendChild(createActualButtons(activityIndex));
+    return activityElement;
+}
+
+// List activities by start time while keeping their original storage indexes.
+function showDayActivities(dayElement, dateString) {
+    const activities = JSON.parse(localStorage.getItem("lifeBalanceActivities") || "[]");
+    const dayActivities = activities.filter(function(activity) {
+        return activity.date === dateString;
+    });
+
+    dayActivities.sort(function(firstActivity, secondActivity) {
+        return timeToMinutes(firstActivity.plannedStart) - timeToMinutes(secondActivity.plannedStart);
+    });
+
+    if (dayActivities.length === 0) {
+        const emptyText = document.createElement("p");
+        emptyText.className = "empty-slot";
+        emptyText.textContent = "No activities";
+        dayElement.appendChild(emptyText);
+    }
+
+    dayActivities.forEach(function(activity) {
+        const activityIndex = activities.indexOf(activity);
+        dayElement.appendChild(createActivityCard(activity, activityIndex));
+    });
 }
 
 // Render one day's activities inside the weekly timetable.
@@ -562,88 +663,7 @@ function renderDay(day, monday, timetable) {
     });
     dayElement.appendChild(heading);
 
-    const activities = JSON.parse(localStorage.getItem("lifeBalanceActivities") || "[]");
-    const dayActivities = activities.filter(function(activity) {
-        return activity.date === dateString;
-    });
-
-    dayActivities.sort(function(firstActivity, secondActivity) {
-        return timeToMinutes(firstActivity.plannedStart) - timeToMinutes(secondActivity.plannedStart);
-    });
-
-    if (dayActivities.length === 0) {
-        const emptyText = document.createElement("p");
-        emptyText.className = "empty-slot";
-        emptyText.textContent = "No activities";
-        dayElement.appendChild(emptyText);
-    }
-
-    dayActivities.forEach(function(activity) {
-        const activityElement = document.createElement("div");
-        activityElement.className = "activity-item " + activity.category;
-
-        const categoryLabel = activity.category.charAt(0).toUpperCase() + activity.category.slice(1);
-        const activityText = document.createElement("span");
-        activityText.textContent = activity.plannedStart + "-" + activity.plannedEnd + " " +
-            activity.name + " (" + categoryLabel + ")";
-
-        const activityIndex = activities.indexOf(activity);
-
-        const deleteButton = document.createElement("button");
-        deleteButton.type = "button";
-        deleteButton.className = "delete-activity";
-        deleteButton.textContent = "Delete";
-
-        deleteButton.addEventListener("click", function() {
-            deleteActivity(activityIndex);
-        });
-
-        const actualStartInput = document.createElement("input");
-        actualStartInput.type = "time";
-        actualStartInput.id = "actual-start-" + activityIndex;
-        actualStartInput.className = "actual-time";
-        actualStartInput.value = activity.actualStart || "";
-
-        const actualEndInput = document.createElement("input");
-        actualEndInput.type = "time";
-        actualEndInput.id = "actual-end-" + activityIndex;
-        actualEndInput.className = "actual-time";
-        actualEndInput.value = activity.actualEnd || "";
-
-        const actualMessage = document.createElement("div");
-        actualMessage.id = "actual-message-" + activityIndex;
-        actualMessage.className = "actual-message";
-
-        const actualSubmitButton = document.createElement("button");
-        actualSubmitButton.type = "button";
-        actualSubmitButton.className = "submit-actual-times";
-        actualSubmitButton.textContent = "Save Actual Times";
-        actualSubmitButton.addEventListener("click", function(event) {
-            handleActualSubmit(event, activityIndex);
-        });
-
-        const completedButton = document.createElement("button");
-        completedButton.type = "button";
-        completedButton.className = "completed-as-planned";
-        completedButton.textContent = "Completed as planned";
-        completedButton.addEventListener("click", function(event) {
-            handleCompletedAsPlanned(event, activityIndex);
-        });
-
-        const actualButtons = document.createElement("div");
-        actualButtons.className = "actual-buttons";
-        actualButtons.appendChild(actualSubmitButton);
-        actualButtons.appendChild(completedButton);
-
-        activityElement.appendChild(activityText);
-        activityElement.appendChild(deleteButton);
-        activityElement.appendChild(actualStartInput);
-        activityElement.appendChild(actualEndInput);
-        activityElement.appendChild(actualMessage);
-        activityElement.appendChild(actualButtons);
-        dayElement.appendChild(activityElement);
-    });
-
+    showDayActivities(dayElement, dateString);
     timetable.appendChild(dayElement);
 }
 
